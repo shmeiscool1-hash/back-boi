@@ -1,16 +1,15 @@
 // server.js
-// Run: npm install express stripe cors && node server.js
+// Run: npm install express stripe cors mongodb && node server.js
 
 const express = require('express');
 const Stripe = require('stripe');
 const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
+const { MongoClient } = require('mongodb');
 
 const app = express();
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY || '');
 
-const DB_FILE = path.join(__dirname, 'leaderboard.json');
+const MONGO_URL = process.env.MONGO_URL || 'mongodb+srv://shmeiscool1_db_user:rSKF09Xe6cbvOaZ6@cluster0.ubk6kc3.mongodb.net/?appName=Cluster0';
 const MIN_AMOUNT = 1;
 
 // ── Moderation ────────────────────────────────────────────────────────────────
@@ -22,24 +21,38 @@ function isBlocked(message) {
   return BLOCKED.some(word => lower.includes(word));
 }
 
+// ── Database ──────────────────────────────────────────────────────────────────
+
+let db;
+
+async function connectDB() {
+  const client = new MongoClient(MONGO_URL);
+  await client.connect();
+  db = client.db('leaderboard');
+  console.log('✅ Connected to MongoDB');
+}
+
+async function getEntries() {
+  return db.collection('entries').find().sort({ amount: -1 }).toArray();
+}
+
+async function upsertEntry(message, dollars) {
+  const normalised = message.toLowerCase();
+  const existing = await db.collection('entries').findOne({ normalised });
+  if (existing) {
+    await db.collection('entries').updateOne(
+      { normalised },
+      { $inc: { amount: dollars } }
+    );
+  } else {
+    await db.collection('entries').insertOne({ message, normalised, amount: dollars });
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 app.use(cors());
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-function readEntries() {
-  try {
-    if (!fs.existsSync(DB_FILE)) return [];
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-  } catch { return []; }
-}
-
-function writeEntries(entries) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(entries, null, 2));
-}
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 
@@ -64,6 +77,7 @@ app.post('/create-payment-intent', async (req, res) => {
     const paymentIntent = await stripe.paymentIntents.create({
       amount: dollars * 100,
       currency: 'usd',
+      payment_method_types: ['card'],
       metadata: {
         message: message.trim().slice(0, 120),
         dollars: String(dollars),
@@ -78,8 +92,6 @@ app.post('/create-payment-intent', async (req, res) => {
 });
 
 // 2. Confirm payment and update leaderboard
-//    Frontend calls this after Stripe confirms the payment, passing the paymentIntentId.
-//    We verify with Stripe that it actually succeeded before writing to the leaderboard.
 app.post('/confirm-payment', async (req, res) => {
   const { paymentIntentId } = req.body;
 
@@ -88,7 +100,6 @@ app.post('/confirm-payment', async (req, res) => {
   }
 
   try {
-    // Verify with Stripe that this payment actually succeeded
     const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
 
     if (pi.status !== 'succeeded') {
@@ -106,20 +117,10 @@ app.post('/confirm-payment', async (req, res) => {
       return res.status(400).json({ error: 'Message not allowed.' });
     }
 
-    const entries = readEntries();
-    const normalised = message.toLowerCase();
-    const existing = entries.find(e => e.message.toLowerCase() === normalised);
-
-    if (existing) {
-      existing.amount += dollars;
-    } else {
-      entries.push({ message, amount: dollars });
-    }
-
-    entries.sort((a, b) => b.amount - a.amount);
-    writeEntries(entries);
+    await upsertEntry(message, dollars);
     console.log(`✓ Leaderboard updated: "${message}" +$${dollars}`);
 
+    const entries = await getEntries();
     res.json({ success: true, entries });
   } catch (err) {
     console.error('Confirm error:', err.message);
@@ -128,12 +129,17 @@ app.post('/confirm-payment', async (req, res) => {
 });
 
 // 3. Get leaderboard
-app.get('/leaderboard', (req, res) => {
-  res.json(readEntries());
+app.get('/leaderboard', async (req, res) => {
+  try {
+    const entries = await getEntries();
+    res.json(entries);
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load leaderboard.' });
+  }
 });
 
 // 4. Admin bypass
-app.post('/admin/post-message', (req, res) => {
+app.post('/admin/post-message', async (req, res) => {
   const adminKey = process.env.ADMIN_KEY || 'myadminkey';
   const { key, message, amount } = req.body;
 
@@ -150,33 +156,24 @@ app.post('/admin/post-message', (req, res) => {
   }
 
   const dollars = parseInt(amount) || 0;
-  const entries = readEntries();
-  const normalised = message.trim().toLowerCase();
-  const existing = entries.find(e => e.message.toLowerCase() === normalised);
-
-  if (existing) {
-    existing.amount += dollars;
-  } else {
-    entries.push({ message: message.trim(), amount: dollars });
-  }
-
-  entries.sort((a, b) => b.amount - a.amount);
-  writeEntries(entries);
+  await upsertEntry(message.trim(), dollars);
   console.log(`[ADMIN] Posted: "${message}" $${dollars}`);
+
+  const entries = await getEntries();
   res.json({ success: true, entries });
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`
+
+connectDB().then(() => {
+  app.listen(PORT, () => {
+    console.log(`
   ✅ Server running at http://localhost:${PORT}
-
-  Setup checklist:
-  1. Add your Stripe key:
-     export STRIPE_SECRET_KEY=sk_test_...
-
-  2. Open http://localhost:${PORT} in your browser
-  `);
+    `);
+  });
+}).catch(err => {
+  console.error('Failed to connect to MongoDB:', err.message);
+  process.exit(1);
 });
